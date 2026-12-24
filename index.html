@@ -15,7 +15,7 @@ iframe{width:100%;height:420px;background:#fff}
 <input id="gkey" type="password" placeholder="Google Gemini API key">
 <select id="model"><option>gemini-3.5-flash-lite</option><option>gemini-3.8-flash</option></select>
 <input id="token" placeholder="PC bridge token (optional)">
-<button id="start">Start (mic + camera)</button>
+<button id="start">Start talking</button>
 <button id="restore">Restore PC theme</button>
 <div id="log"></div>
 <input id="text" placeholder="Type and press Enter" style="width:90%">
@@ -41,13 +41,10 @@ function link(href, label, download) {
   if (download) a.download = download;
   log("Nova", "").append(a);
 }
+const SYSTEM = "You are Nova, a warm assistant. Keep replies short; they are spoken. Match the user's mood with set_mood. Emails are drafts only. Never claim success a tool did not report.";
 function say(msg) {
   log("Nova", msg);
-  const u = new SpeechSynthesisUtterance(msg);
-  u.rate = mood === "excited" ? 1.2 : mood === "sad" ? 0.9 : 1;
-  const listening = rec; if (listening) { rec.paused = true; rec.abort(); }
-  u.onend = u.onerror = () => { if (listening) { listening.paused = false; try { listening.start(); } catch {} } };
-  speechSynthesis.speak(u);
+  if (!live) speechSynthesis.speak(new SpeechSynthesisUtterance(msg));
 }
 async function bridge(name, args = {}) {
   if (!$("token").value) return "PC bridge not connected";
@@ -144,7 +141,7 @@ async function ask(text) {
         headers: {"content-type": "application/json", "x-goog-api-key": $("gkey").value.trim()},
         body: JSON.stringify({contents: history,
           tools: [{functionDeclarations: $("token").value ? [...TOOLS, ...PC] : TOOLS}],
-          systemInstruction: {parts: [{text: "You are Nova, a warm assistant. Keep replies short; they are spoken. Match the user's mood with set_mood. Emails are drafts only. Never claim success a tool did not report."}]}})});
+          systemInstruction: {parts: [{text: SYSTEM}]}})});
       const data = await r.json();
       if (r.status === 429) throw Error("Free limit reached. Wait a while or switch model.");
       if (!r.ok) throw Error(data.error?.message || r.status);
@@ -176,21 +173,67 @@ $("text").onkeydown = e => {
 $("restore").onclick = async () => log("Nova", await bridge("restore_theme"));
 setInterval(() => { if (!busy && Date.now() - last > 300000) { last = Infinity; snake(); } }, 5000);
 
-function listen() {
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) return log("Nova", "Voice needs Chrome or Edge. Typing still works.");
-  rec = new SR(); rec.continuous = true;
-  rec.onresult = e => {
-    const said = e.results[e.results.length - 1][0].transcript.trim();
-    const named = /nova/i.test(said);
-    if (!named && Date.now() > awake) return;
-    awake = Date.now() + 30000; last = Date.now();
-    if (named) theme();
-    if (/^(hey )?nova[.!]?$/i.test(said)) say("Yes?"); else ask(said);
+let live, hasHands;
+function stopLive(why) {
+  const s = live; if (!s) return; live = null;
+  s.stream?.getTracks().forEach(t => t.stop());
+  s.mic.close(); s.out.close(); s.ws?.close();
+  $("start").textContent = "Start talking";
+  log("Nova", why);
+}
+async function startLive() {
+  const s = live = {mic: new AudioContext({sampleRate: 16000}), out: new AudioContext({sampleRate: 24000}),
+    playing: new Set(), next: 0, lines: {}};
+  $("start").textContent = "Stop talking";
+  try { s.stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true}}); }
+  catch { return stopLive("Microphone blocked."); }
+  if (live !== s) return s.stream.getTracks().forEach(t => t.stop());
+  s.ws = new WebSocket("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=" + encodeURIComponent($("gkey").value.trim()));
+  s.ws.binaryType = "arraybuffer";
+  const send = m => s.ws.readyState === 1 && s.ws.send(JSON.stringify(m));
+  s.ws.onopen = () => send({setup: {model: "models/gemini-4-live",
+    generationConfig: {responseModalities: ["AUDIO"]}, inputAudioTranscription: {}, outputAudioTranscription: {},
+    systemInstruction: {parts: [{text: SYSTEM}]},
+    tools: [{functionDeclarations: $("token").value ? [...TOOLS, ...PC] : TOOLS}]}});
+  s.ws.onclose = e => { if (live === s) stopLive("Voice session ended. " + e.reason); };
+  s.ws.onmessage = async e => {
+    const m = JSON.parse(typeof e.data === "string" ? e.data : new TextDecoder().decode(e.data));
+    if (m.setupComplete) { record(s, send); log("Nova", "Listening. Just talk."); }
+    const c = m.serverContent;
+    if (c?.interrupted) { s.playing.forEach(n => n.stop()); s.playing.clear(); s.next = 0; }
+    for (const p of c?.modelTurn?.parts || []) if (p.inlineData) play(s, p.inlineData.data);
+    if (c?.inputTranscription) caption(s, "You", c.inputTranscription.text);
+    if (c?.outputTranscription) caption(s, "Nova", c.outputTranscription.text);
+    if (c?.turnComplete) { s.lines = {}; s.named = false; }
+    for (const f of m.toolCall?.functionCalls || []) {
+      const result = await run(f.name, f.args || {});
+      send({toolResponse: {functionResponses: [{id: f.id, name: f.name, response: {result}}]}});
+    }
   };
-  rec.onerror = e => { if (e.error === "not-allowed") { rec.paused = true; log("Nova", "Microphone blocked."); } };
-  rec.onend = () => { if (!rec.paused) setTimeout(() => { try { rec.start(); } catch {} }, 300); };
-  rec.start();
+}
+function caption(s, who, text = "") {
+  s.lines[who] ||= log(who, "");
+  s.lines[who].textContent += text;
+  last = Date.now();
+  if (who === "You" && !s.named && /nova/i.test(s.lines.You.textContent)) { s.named = true; theme(); }
+}
+function record(s, send) {
+  const node = s.mic.createScriptProcessor(2048, 1, 1);
+  node.onaudioprocess = e => {
+    const pcm = Int16Array.from(e.inputBuffer.getChannelData(0), v => Math.max(-1, Math.min(1, v)) * 32767);
+    send({realtimeInput: {audio: {mimeType: "audio/pcm;rate=16000",
+      data: btoa(String.fromCharCode(...new Uint8Array(pcm.buffer)))}}});
+  };
+  s.mic.createMediaStreamSource(s.stream).connect(node);
+  node.connect(s.mic.destination);
+}
+function play(s, data) {
+  const pcm = new Int16Array(Uint8Array.from(atob(data), c => c.charCodeAt(0)).buffer);
+  const buf = s.out.createBuffer(1, pcm.length, 24000);
+  buf.getChannelData(0).set(Float32Array.from(pcm, v => v / 32768));
+  const n = s.out.createBufferSource(); n.buffer = buf; n.connect(s.out.destination);
+  s.next = Math.max(s.next, s.out.currentTime); n.start(s.next); s.next += buf.duration;
+  s.playing.add(n); n.onended = () => s.playing.delete(n);
 }
 
 async function hands() {
@@ -221,9 +264,10 @@ async function hands() {
 }
 
 $("start").onclick = () => {
-  $("start").disabled = true;
-  listen();
-  hands().catch(e => log("Nova", "Camera off: " + e.message));
-  say("Nova is ready.");
+  if (live) return stopLive("Voice off.");
+  if (!$("gkey").value.trim()) return log("Nova", "Paste your Gemini API key first.");
+  speechSynthesis.cancel();
+  startLive();
+  if (!hasHands) { hasHands = true; hands().catch(e => log("Nova", "Camera off: " + e.message)); }
 };
 </script></body></html>
