@@ -5,14 +5,15 @@
 :root{--h:265}
 body{margin:0;font:16px system-ui,sans-serif;color:#eee;background:linear-gradient(hsl(var(--h) 45% 8%),hsl(var(--h) 55% 22%)) fixed;transition:.5s}
 main{max-width:760px;margin:auto;padding:16px}
-input,button{font:inherit;padding:8px 12px;border-radius:8px;border:1px solid #fff4;background:#0006;color:#fff;margin:3px 0}
+input,button,select{font:inherit;padding:8px 12px;border-radius:8px;border:1px solid #fff4;background:#0006;color:#fff;margin:3px 0}
 a{color:#9df} #log{height:35vh;overflow:auto;white-space:pre-wrap}
 video{width:240px;transform:scaleX(-1);border-radius:8px} canvas,iframe{max-width:100%;border:0;background:#111;border-radius:8px}
 iframe{width:100%;height:420px;background:#fff}
 #dot{position:fixed;width:18px;height:18px;border-radius:9px;background:#fff;pointer-events:none;left:-30px;z-index:9}
 </style></head><body><main>
 <h1>Nova</h1>
-<input id="key" type="password" placeholder="Anthropic API key">
+<input id="gkey" type="password" placeholder="Google Gemini API key">
+<select id="model"><option>gemini-3.5-flash-lite</option><option>gemini-3.8-flash</option></select>
 <input id="token" placeholder="PC bridge token (optional)">
 <button id="start">Start (mic + camera)</button>
 <button id="restore">Restore PC theme</button>
@@ -23,7 +24,8 @@ iframe{width:100%;height:420px;background:#fff}
 </main><div id="dot"></div>
 <script type="module">
 const $ = id => document.getElementById(id);
-for (const id of ["key", "token"]) {
+localStorage.removeItem("nova-key");
+for (const id of ["gkey", "token"]) {
   $(id).value = localStorage.getItem("nova-" + id) || "";
   $(id).onchange = () => localStorage.setItem("nova-" + id, $(id).value.trim());
 }
@@ -92,9 +94,9 @@ function snake() {
   }, 80);
 }
 
-const tool = (name, description, ...keys) => ({name, description, input_schema: {type: "object",
-  properties: Object.fromEntries(keys.map(k => [k, {type: k === "keys" ? "array" : "string",
-    ...(k === "keys" && {items: {type: "string"}})}])), required: keys}});
+const tool = (name, description, ...keys) => ({name, description, ...(keys.length && {parameters: {
+  type: "object", required: keys, properties: Object.fromEntries(keys.map(k =>
+    [k, k === "keys" ? {type: "array", items: {type: "string"}} : {type: "string"}]))}})});
 const TOOLS = [
   tool("set_mood", "User's mood: neutral, happy, sad, stressed or excited", "value"),
   tool("open_url", "Offer a web link", "url"),
@@ -133,31 +135,35 @@ async function ask(text) {
   if (busy) return;
   busy = true; last = Date.now(); log("You", text);
   const start = history.length;
-  history.push({role: "user", content: text});
+  history.push({role: "user", parts: [{text}]});
   try {
     for (let step = 0; ; step++) {
-      if (step > 12) throw Error("Too many steps");
-      const r = await fetch("https://api.anthropic.com/v1/messages", {method: "POST",
-        headers: {"content-type": "application/json", "x-api-key": $("key").value.trim(),
-          "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true"},
-        body: JSON.stringify({model: "claude-sonnet-5-6", max_tokens: 8000, messages: history,
-          tools: $("token").value ? [...TOOLS, ...PC] : TOOLS,
-          system: "You are Nova, a warm assistant. Keep replies short; they are spoken. Match the user's mood with set_mood. Emails are drafts only. Never claim success a tool did not report."})});
+      if (step > 8) throw Error("Too many steps");
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${$("model").value}:generateContent`, {
+        method: "POST",
+        headers: {"content-type": "application/json", "x-goog-api-key": $("gkey").value.trim()},
+        body: JSON.stringify({contents: history,
+          tools: [{functionDeclarations: $("token").value ? [...TOOLS, ...PC] : TOOLS}],
+          systemInstruction: {parts: [{text: "You are Nova, a warm assistant. Keep replies short; they are spoken. Match the user's mood with set_mood. Emails are drafts only. Never claim success a tool did not report."}]}})});
       const data = await r.json();
+      if (r.status === 429) throw Error("Free limit reached. Wait a while or switch model.");
       if (!r.ok) throw Error(data.error?.message || r.status);
-      history.push({role: "assistant", content: data.content});
-      const calls = data.content.filter(b => b.type === "tool_use");
-      if (data.stop_reason !== "tool_use") {
-        if (calls.length) throw Error("Reply was cut off");
-        say(data.content.map(b => b.text || "").join(" ")); break;
+      const reply = data.candidates?.[0];
+      if (!reply?.content?.parts || reply.finishReason !== "STOP")
+        throw Error("No complete reply (" + (reply?.finishReason || "blocked") + ")");
+      history.push(reply.content);  // keep as is: it carries thought signatures
+      const calls = reply.content.parts.filter(p => p.functionCall);
+      if (!calls.length) {
+        say(reply.content.parts.filter(p => !p.thought).map(p => p.text || "").join("")); break;
       }
-      const results = [];
-      for (const c of calls) results.push({type: "tool_result", tool_use_id: c.id, content: await run(c.name, c.input)});
-      history.push({role: "user", content: results});
+      const parts = [];
+      for (const {functionCall: c} of calls) parts.push({functionResponse: {
+        name: c.name, ...(c.id && {id: c.id}), response: {result: await run(c.name, c.args || {})}}});
+      history.push({role: "user", parts});
     }
   } catch (e) { history.length = start; say("Sorry: " + e.message); }
-  const turns = history.flatMap((m, i) => m.role === "user" && typeof m.content === "string" ? [i] : []);
-  if (turns.length > 10) history = history.slice(turns.at(-10));
+  const turns = history.flatMap((m, i) => m.role === "user" && m.parts[0].text !== undefined ? [i] : []);
+  if (turns.length > 8) history = history.slice(turns.at(-8));
   busy = false; last = Date.now(); awake = Date.now() + 30000;
 }
 

@@ -3,7 +3,6 @@ import ctypes, json, os, subprocess, sys, time, urllib.parse, webbrowser, winreg
 from pathlib import Path
 import cv2, numpy as np, pyautogui
 
-MODEL = os.getenv("NOVA_MODEL", "claude-sonnet-5-6")
 HERE = Path(__file__).parent
 WORK = Path.home() / "NovaFiles"
 WORK.mkdir(exist_ok=True)
